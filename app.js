@@ -80,7 +80,174 @@ async function task(fn,msg="İşlem yapılıyor…"){if(working)return;busy(msg)
 function leave(){return !dirty||confirm("Kaydedilmemiş değişiklikler var. Bu ekrandan çıkılsın mı?")}
 function change(){dirty=true;prepared=null;const b=$("shareReady");if(b)b.hidden=true}
 function html(s){$("content").innerHTML=s}
-function go(v,force=false){if(!force&&!leave())return;dirty=false;prepared=null;draft=null;projectDraft=null;view=v;document.querySelectorAll(".nav button").forEach(b=>b.classList.toggle("active",b.dataset.view===v));if(v==="home")dashboard();if(v==="projects")projectList();if(v==="reports")reportList();if(v==="new")newReportScreen();if(v==="account")accountScreen();window.scrollTo(0,0)}
+const zipUtility=function zipUtility(){
+ const table=new Uint32Array(256);
+ for(let i=0;i<256;i++){let c=i;for(let j=0;j<8;j++)c=c&1?0xedb88320^(c>>>1):c>>>1;table[i]=c>>>0}
+ function crc(d){let c=0xffffffff;for(const b of d)c=table[(c^b)&255]^(c>>>8);return(c^0xffffffff)>>>0}
+ function pack(files){
+  const chunks=[],central=[];let offset=0,centralSize=0;
+  const enc=new TextEncoder(),now=new Date();
+  const dt=((Math.max(1980,now.getFullYear())-1980)<<9)|((now.getMonth()+1)<<5)|now.getDate(),tm=(now.getHours()<<11)|(now.getMinutes()<<5)|(now.getSeconds()>>1);
+  if(files.size>65535)throw Error("Standart ZIP dosya sayısı sınırı aşıldı.");
+  for(const [name,d] of files){
+   if(offset+d.length>0xffffffff)throw Error("Standart ZIP boyutu sınırı aşıldı.");
+   const n=enc.encode(name),c=crc(d),local=new Uint8Array(30+n.length),l=new DataView(local.buffer);
+   l.setUint32(0,0x04034b50,true);l.setUint16(4,20,true);l.setUint16(6,0x800,true);l.setUint16(10,tm,true);l.setUint16(12,dt,true);l.setUint32(14,c,true);l.setUint32(18,d.length,true);l.setUint32(22,d.length,true);l.setUint16(26,n.length,true);local.set(n,30);
+   const dir=new Uint8Array(46+n.length),v=new DataView(dir.buffer);
+   v.setUint32(0,0x02014b50,true);v.setUint16(4,20,true);v.setUint16(6,20,true);v.setUint16(8,0x800,true);v.setUint16(12,tm,true);v.setUint16(14,dt,true);v.setUint32(16,c,true);v.setUint32(20,d.length,true);v.setUint32(24,d.length,true);v.setUint16(28,n.length,true);v.setUint32(42,offset,true);dir.set(n,46);
+   chunks.push(local,d);central.push(dir);offset+=local.length+d.length;centralSize+=dir.length;
+  }
+  if(offset+centralSize+22>0xffffffff)throw Error("Standart ZIP boyutu sınırı aşıldı.");
+  const end=new Uint8Array(22),e=new DataView(end.buffer);
+  e.setUint32(0,0x06054b50,true);e.setUint16(8,files.size,true);e.setUint16(10,files.size,true);e.setUint32(12,centralSize,true);e.setUint32(16,offset,true);
+  return new Blob([...chunks,...central,end],{type:"application/zip"});
+ }
+ return {pack,crc};
+};
+const photoArchive=(function archiveModule(){
+ function shortDate(d){return d.slice(8,10)+"."+d.slice(5,7)+"."+d.slice(2,4)}
+ function cleanName(s){return String(s).replace(/[\\/:*?"<>|\u0000-\u001f]/g,"-").trim()}
+ function photoName(p,date,index){
+  const n=Number(p.number);
+  return(Number.isSafeInteger(n)&&n>0?String(n):"ESKI_"+String(index+1).padStart(3,"0"))+"_"+shortDate(date)+".jpg";
+ }
+ function groupsFor(projectId){
+  const map=new Map();
+  for(const report of reports.filter(r=>r.project_id===projectId)){
+   const date=report.report_date;
+   if(!map.has(date))map.set(date,[]);
+   map.get(date).push(...(Array.isArray(report.photos)?report.photos:[]).map(p=>({...p})));
+  }
+  return Array.from(map.entries()).filter(([,photos])=>photos.length).map(([date,photos])=>{
+   photos.sort((a,b)=>(Number(a.number)||Number.MAX_SAFE_INTEGER)-(Number(b.number)||Number.MAX_SAFE_INTEGER));
+   return {date,photos};
+  }).sort((a,b)=>b.date.localeCompare(a.date));
+ }
+ async function zipDay(project,group){
+  await task(async()=>{
+   const files=new Map();
+   for(let i=0;i<group.photos.length;i++){
+    const p=group.photos[i];
+    $("busyText").textContent="ZIP hazırlanıyor: "+(i+1)+"/"+group.photos.length;
+    const blob=checked(await bucket.download(p.path));
+    files.set(photoName(p,group.date,i),new Uint8Array(await blob.arrayBuffer()));
+   }
+   const name=cleanName(shortDate(group.date)+" "+project.name+" Şantiye Fotoğrafları")+".zip";
+   downloadBlob(zipUtility().pack(files),name);
+   notice("Şantiye fotoğrafları ZIP dosyası hazır.");
+  },"Fotoğraflar indiriliyor…");
+ }
+ async function openPhoto(p,name){
+  const dialog=el("dialog","archive-dialog");
+  const bar=el("div","archive-dialog-bar");
+  bar.append(el("strong","",name),btn("Kapat",()=>dialog.close()));
+  const body=el("div","archive-dialog-body","Fotoğraf yükleniyor…");
+  dialog.append(bar,body);
+  document.body.append(dialog);
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+  dialog.addEventListener("click",e=>{if(e.target===dialog)dialog.close()});
+  dialog.showModal();
+  try{
+   const blob=checked(await bucket.download(p.path));
+   if(!dialog.isConnected)return;
+   const url=URL.createObjectURL(blob);
+   dialog.addEventListener("close",()=>URL.revokeObjectURL(url),{once:true});
+   body.replaceChildren(img(url));
+   if(p.caption)body.append(el("p","",p.caption));
+   bar.append(btn("Fotoğraf indir",()=>downloadBlob(blob,name),"primary"));
+  }catch(e){body.textContent="Fotoğraf yüklenemedi: "+e.message}
+ }
+ function renderArchiveDay(project,group,root){
+  const grid=el("div","archive-grid");
+  root.replaceChildren(grid);
+  let observer=null;
+  if(typeof IntersectionObserver!=="undefined"){
+   observer=new IntersectionObserver(entries=>{
+    for(const e of entries)if(e.isIntersecting){
+     observer.unobserve(e.target);
+     e.target.loadPhoto();
+    }
+   },{rootMargin:"150px"});
+  }
+  group.photos.forEach((p,i)=>{
+   const name=photoName(p,group.date,i);
+   const item=el("article","archive-photo");
+   const preview=el("button","archive-thumb","Fotoğraf yükleniyor…");
+   preview.type="button";
+   preview.onclick=()=>openPhoto(p,name);
+   preview.loadPhoto=async()=>{
+    try{
+     if(!preview.isConnected)return;
+     const result=checked(await bucket.createSignedUrl(p.path,900));
+     if(!preview.isConnected)return;
+     const im=img(result.signedUrl);
+     im.alt=name;im.loading="lazy";
+     preview.replaceChildren(im);
+    }catch(e){preview.textContent="Önizleme yüklenemedi"}
+   };
+   item.append(preview,el("strong","archive-filename",name));
+   if(p.caption)item.append(el("p","muted small",p.caption));
+   item.append(btn("Büyüt",()=>openPhoto(p,name)));
+   grid.append(item);
+   if(observer)observer.observe(preview);
+   else preview.loadPhoto();
+  });
+  return observer;
+ }
+ function archiveScreen(){
+  const h=heading("FOTOĞRAF ARŞİVİ","Şantiye Fotoğrafları","Projelerinin fotoğraflarını tarih bazında incele ve ZIP olarak indir.");
+  const controls=el("div","panel archive-controls");
+  const label=el("label","","Proje");
+  const projectSelect=el("select");
+  const month=el("input");month.type="month";
+  const monthLabel=el("label","","Aya göre filtrele");
+  const dateBlock=el("div"),projectBlock=el("div");
+  projectBlock.append(label,projectSelect);
+  dateBlock.append(monthLabel,month);
+  controls.append(projectBlock,dateBlock);
+  const area=el("div","archive-days");
+  if(!projects.length){content(h,empty("Henüz bir proje oluşturulmadı."));return}
+  for(const p of projects){const o=el("option","",p.name);o.value=p.id;projectSelect.append(o)}
+  function update(){
+   const project=projects.find(p=>p.id===projectSelect.value);
+   if(!project)return;
+   const groups=groupsFor(project.id).filter(g=>!month.value||g.date.startsWith(month.value));
+   const count=groups.reduce((n,g)=>n+g.photos.length,0);
+   area.replaceChildren();
+   const summary=el("div","stats");
+   [["Fotoğraflar",count],["Kayıtlı günler",groups.length]].forEach(([t,n])=>{
+    const c=el("div","card stat");
+    c.append(el("span","muted",t),el("strong","",String(n)));
+    summary.append(c);
+   });
+   area.append(summary);
+   if(!groups.length){area.append(empty("Seçilen dönemde fotoğraf bulunamadı."));return}
+   for(const group of groups){
+    const card=el("section","card archive-day");
+    const top=el("div","archive-day-head");
+    const info=el("div");
+    info.append(el("h3","",dateLabel(group.date)),el("p","muted small",group.photos.length+" fotoğraf"));
+    const actions=el("div","actions"),gallery=el("div","archive-gallery");
+    gallery.hidden=true;
+    let observer=null;
+    const toggle=btn("Fotoğrafları göster",()=>{
+     gallery.hidden=!gallery.hidden;
+     toggle.textContent=gallery.hidden?"Fotoğrafları göster":"Fotoğrafları gizle";
+     if(!gallery.hidden&&!gallery.children.length)observer=renderArchiveDay(project,group,gallery);
+     if(gallery.hidden&&observer){observer.disconnect();gallery.replaceChildren();observer=null}
+    });
+    actions.append(toggle,btn("ZIP indir",()=>zipDay(project,group),"primary"));
+    top.append(info,actions);
+    card.append(top,gallery);
+    area.append(card);
+   }
+  }
+  projectSelect.onchange=month.onchange=update;
+  content(h,controls,area);update();
+ }
+ return {archiveScreen,photoName};
+})();
+function go(v,force=false){if(!force&&!leave())return;dirty=false;prepared=null;draft=null;projectDraft=null;view=v;document.querySelectorAll(".nav button").forEach(b=>b.classList.toggle("active",b.dataset.view===v));if(v==="home")dashboard();if(v==="projects")projectList();if(v==="reports")reportList();if(v==="new")newReportScreen();if(v==="account")accountScreen();if(v==="photos")photoArchive.archiveScreen();window.scrollTo(0,0)}
 function heading(k,t,desc,actions=[]){const h=el("div","heading");const left=el("div");left.append(el("div","eyebrow",k),el("h1","",t),el("p","",desc));const a=el("div","actions");actions.forEach(x=>a.append(x));h.append(left,a);return h}
 function empty(t){return el("div","empty",t)}
 function content(...nodes){$("content").replaceChildren(...nodes)}
@@ -91,7 +258,20 @@ async function upload(src,folder,created){const blob=await (await fetch(src)).bl
 async function cleanup(paths){if(!paths.length)return;try{for(let i=0;i<paths.length;i+=50)checked(await bucket.remove(paths.slice(i,i+50)));paths.forEach(p=>urls.delete(p))}catch(e){console.error(e);notice("Kayıt tamamlandı ancak bazı kullanılmayan görseller temizlenemedi.",true)}}
 function userAlias(s){return s.toLowerCase().trim()+"@users.rapor.example.com"}
 function authError(e){let s=e.message||String(e);if(/invalid login credentials/i.test(s))return "Kullanıcı adı veya şifre hatalı.";if(/already registered|already exists/i.test(s))return "Bu kullanıcı adı zaten kullanılıyor.";if(/email not confirmed/i.test(s))return "Supabase e-posta onayı ayarını kontrol edin.";return s}
-async function refresh(){const [a,b]=await Promise.all([sb.from("dr_projects").select("*").order("created_at",{ascending:false}),sb.from("dr_reports").select("*").order("report_date",{ascending:false}).order("created_at",{ascending:false})]);projects=checked(a);reports=checked(b)}
+
+async function refresh(){
+ async function all(table,order){
+  const out=[];let from=0;
+  for(;;){
+   const rows=checked(await sb.from(table).select("*").order(order,{ascending:false}).order("id",{ascending:false}).range(from,from+199));
+   out.push(...rows);
+   if(rows.length<200)break;
+   from+=200;
+  }
+  return out;
+ }
+ [projects,reports]=await Promise.all([all("dr_projects","created_at"),all("dr_reports","report_date")]);
+}
 async function activate(u){user=u;$("auth").hidden=true;$("shell").hidden=false;$("usernameDisplay").textContent=u.user_metadata?.username||u.email.split("@")[0];await refresh();go("home",true)}
 let register=false;
 $("authToggle").onclick=()=>{register=!register;$("authTitle").textContent=register?"Hesap oluştur":"Hesabına giriş yap";$("authSubmit").textContent=register?"Üye ol":"Giriş yap";$("authToggle").textContent=register?"Zaten hesabın var mı? Giriş yap":"Hesabın yok mu? Üye ol";$("authPassword").autocomplete=register?"new-password":"current-password"};
@@ -133,7 +313,7 @@ for(const [id,key] of [["rWorks","works"],["rStaff","staff"],["rNotes","notes"]]
 $("save2").onclick=saveReport;$("pdf").onclick=()=>makePdf(true);$("share").onclick=()=>makePdf(false);$("shareReady").onclick=sharePdf;
 $("rPhotos").onchange=()=>task(async()=>{let fail=0;for(const f of Array.from($("rPhotos").files)){try{d.photos.push({path:"",src:await processImage(f,false),caption:""})}catch(e){fail++}}$("rPhotos").value="";change();photoList();render();if(fail)notice(fail+" fotoğraf okunamadı. JPG veya PNG deneyin.",true)},"Fotoğraflar hazırlanıyor…");
 photoList();render()}
-function photoList(){const list=$("photoList");list.replaceChildren();list.append(el("p","muted small",draft.photos.length+" fotoğraf"));draft.photos.forEach((p,i)=>{const item=el("div","photoitem");const cap=el("input");cap.placeholder="Açıklama (isteğe bağlı)";cap.maxLength=180;cap.value=p.caption||"";cap.oninput=()=>{p.caption=cap.value;change();schedule()};const actions=el("div","actions");const move=n=>{const j=i+n;if(j<0||j>=draft.photos.length)return;[draft.photos[i],draft.photos[j]]=[draft.photos[j],draft.photos[i]];change();photoList();render()};const up=btn("↑",()=>move(-1)),down=btn("↓",()=>move(1));up.disabled=i===0;down.disabled=i===draft.photos.length-1;actions.append(el("span","muted small","#"+(i+1)),up,down,btn("Sil",()=>{draft.photos.splice(i,1);change();photoList();render()},"danger"));item.append(img(p.src),cap,actions);list.append(item)})}
+function photoList(){const list=$("photoList");list.replaceChildren();list.append(el("p","muted small",draft.photos.length+" fotoğraf"));draft.photos.forEach((p,i)=>{const item=el("div","photoitem");const cap=el("input");cap.placeholder="Açıklama (isteğe bağlı)";cap.maxLength=180;cap.value=p.caption||"";cap.oninput=()=>{p.caption=cap.value;change();schedule()};const actions=el("div","actions");const move=n=>{const j=i+n;if(j<0||j>=draft.photos.length)return;[draft.photos[i],draft.photos[j]]=[draft.photos[j],draft.photos[i]];change();photoList();render()};const up=btn("↑",()=>move(-1)),down=btn("↓",()=>move(1));up.disabled=i===0;down.disabled=i===draft.photos.length-1;actions.append(el("span","muted small",p.number?photoArchive.photoName(p,draft.date,i):"#"+(i+1)),up,down,btn("Sil",()=>{draft.photos.splice(i,1);change();photoList();render()},"danger"));item.append(img(p.src),cap,actions);list.append(item)})}
 const icons={works:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="none" stroke="#19bf41" stroke-width="3"/><path d="M8 16l5 5L25 9" fill="none" stroke="#19bf41" stroke-width="3" stroke-linecap="round"/></svg>',staff:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M4 23V16a12 12 0 0124 0v7l3 2v3H1v-3z" fill="#ffe364" stroke="#c8b13c"/><path d="M16 4v13" stroke="#d5b933" stroke-width="2"/></svg>',notes:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="3" width="22" height="26" rx="2" fill="#fff" stroke="#555" stroke-width="2"/><path d="M7 9h14M7 14h14M7 19h14M7 24h9M20 22L29 8" stroke="#555" stroke-width="2"/></svg>'};
 function fullHeader(d){const h=el("div","reporthead");const date=el("div","reportdate",dateLabel(d.date));date.append(el("small","",weekday(d.date)));const title=el("div","reporttitle");title.append(el("span","","GÜNLÜK RAPOR"));const row=el("div","projectband");if(d.cover)row.append(img(d.cover));const info=el("div","projectinfo",d.snapshot.name);info.append(el("small","",address(d.snapshot)));row.append(info);h.append(date,title,row);return h}
 function contHeader(d,title){const h=el("div","conthead"),left=el("div"),date=el("div","date",dateLabel(d.date));left.append(el("strong","",title),el("small","",d.snapshot.name+" "+address(d.snapshot)));date.append(el("small","",weekday(d.date)));h.append(left,date);return h}
@@ -151,7 +331,7 @@ sizeReportPhotos(pages);$("pageCount").textContent=pages.children.length+" A4 sa
 function zoom(){const p=$("pages"),v=$("previewScroll");if(p&&v)p.style.zoom=String(Math.min(1,Math.max(.15,v.clientWidth/794)))}
 function schedule(){clearTimeout(renderTimer);renderTimer=setTimeout(render,120)}
 window.addEventListener("resize",zoom);
-function saveReport(){if(!draft)return;task(async()=>{const d=draft;if(!/^\d{4}-\d{2}-\d{2}$/.test(d.date))throw Error("Geçerli bir tarih girin.");const old=reports.find(r=>r.id===d.id);const created=[],paths=[];let saved;try{for(const p of d.photos)paths.push(p.path||await upload(p.src,"reports",created));const data={user_id:user.id,project_id:d.project_id,snapshot:d.snapshot,report_date:d.date,works:formatReportText(d.works,"works"),staff:formatReportText(d.staff,"staff"),notes:formatReportText(d.notes,"notes"),photos_per_page:d.per,photos:d.photos.map((p,i)=>({path:paths[i],caption:p.caption||""})),updated_at:new Date().toISOString()};saved=checked(d.id?await sb.from("dr_reports").update(data).eq("id",d.id).select("*").single():await sb.from("dr_reports").insert(data).select("*").single())}catch(e){await cleanup(created);throw e}d.id=saved.id;d.photos.forEach((p,i)=>p.path=paths[i]);dirty=false;if(old)await cleanup(old.photos.map(p=>p.path).filter(p=>p&&!paths.includes(p)));await refresh();notice("Rapor kaydedildi.")},"Rapor ve fotoğraflar kaydediliyor…")}
+function saveReport(){if(!draft)return;task(async()=>{const d=draft;if(!/^\d{4}-\d{2}-\d{2}$/.test(d.date))throw Error("Geçerli bir tarih girin.");const old=reports.find(r=>r.id===d.id);const created=[],paths=[];let saved;try{for(const p of d.photos)paths.push(p.path||await upload(p.src,"reports",created));const data={user_id:user.id,project_id:d.project_id,snapshot:d.snapshot,report_date:d.date,works:formatReportText(d.works,"works"),staff:formatReportText(d.staff,"staff"),notes:formatReportText(d.notes,"notes"),photos_per_page:d.per,photos:d.photos.map((p,i)=>({path:paths[i],caption:p.caption||""})),updated_at:new Date().toISOString()};saved=checked(d.id?await sb.from("dr_reports").update(data).eq("id",d.id).select("*").single():await sb.from("dr_reports").insert(data).select("*").single())}catch(e){await cleanup(created);throw e}d.id=saved.id;d.photos.forEach((p,i)=>{p.path=paths[i];p.number=saved.photos[i]?.number});photoList();dirty=false;if(old)await cleanup(old.photos.map(p=>p.path).filter(p=>p&&!paths.includes(p)));await refresh();notice("Rapor kaydedildi.")},"Rapor ve fotoğraflar kaydediliyor…")}
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=el("a");a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
 async function makePdf(download){if(!draft)return;await task(async()=>{if(!window.html2canvas||!window.jspdf)throw Error("PDF kütüphanesi yüklenemedi. İnternet bağlantısını kontrol edin.");render();const pages=$("pages");pages.style.zoom="1";try{await document.fonts.ready;await Promise.all([...pages.querySelectorAll("img")].map(n=>n.decode()));const pdf=new window.jspdf.jsPDF({orientation:"portrait",unit:"mm",format:"a4",compress:true});const sheets=[...pages.children];for(let i=0;i<sheets.length;i++){$("busyText").textContent="PDF hazırlanıyor: "+(i+1)+"/"+sheets.length;const canvas=await captureReportSheet(sheets[i]);if(i)pdf.addPage();pdf.addImage(canvas.toDataURL("image/jpeg",.94),"JPEG",0,0,210,297);canvas.width=1;canvas.height=1}prepared={blob:pdf.output("blob"),name:filename(draft)};if(download){downloadBlob(prepared.blob,prepared.name);notice("PDF hazırlandı.")}else{$("shareReady").hidden=false;notice("PDF hazır. PDF paylaş düğmesine basıp WhatsApp'ı seç.")}}finally{zoom()}},"PDF hazırlanıyor…")}
 async function sharePdf(){if(!prepared)return;const file=new File([prepared.blob],prepared.name,{type:"application/pdf"});try{if(navigator.canShare?.({files:[file]})&&navigator.share){await navigator.share({files:[file],title:prepared.name});return}downloadBlob(prepared.blob,prepared.name);notice("Bu tarayıcı dosya paylaşımını desteklemiyor. İndirilen PDF'yi WhatsApp'a ekleyin.")}catch(e){if(e.name!=="AbortError"){downloadBlob(prepared.blob,prepared.name);notice("Paylaşım başarısız. PDF indirildi; WhatsApp'a ekleyebilirsiniz.",true)}}}

@@ -15,8 +15,65 @@ const dateLabel=d=>dateObj(d).toLocaleDateString("tr-TR",{day:"2-digit",month:"2
 const weekday=d=>dateObj(d).toLocaleDateString("tr-TR",{weekday:"long"}).toLocaleUpperCase("tr-TR");
 const address=p=>{const s=[p.district,[p.block,p.parcel].filter(Boolean).join("/")].filter(Boolean).join(" ");return s?"("+s+")":""};
 const initials=s=>(s.toLocaleUpperCase("tr-TR").match(/[A-ZÇĞİÖŞÜ]+|\d+/g)||[]).map(t=>/^\d+$/.test(t)?t:t[0]).join("");
-const filename=r=>((r.snapshot.code||initials(r.snapshot.name)||"RAPOR")+" "+r.date.slice(8,10)+r.date.slice(5,7)+r.date.slice(2,4)).replace(/[\\/:*?"<>|]/g,"-")+".pdf";
+const filename=r=>((r.snapshot.code||initials(r.snapshot.name)||"RAPOR")+" - "+r.date.slice(8,10)+r.date.slice(5,7)+r.date.slice(2,4)+" - Günlük Rapor").replace(/[\\/:*?"<>|]/g,"-")+".pdf";
 const lines=s=>String(s||"").split(/\r?\n/).map(x=>x.trim().replace(/^•\s*/,"")).filter(Boolean);
+
+function upperFirstTR(s){return s.replace(/\p{L}/u,c=>c.toLocaleUpperCase("tr-TR"))}
+function titleCaseTR(s){
+ return s.toLocaleLowerCase("tr-TR").replace(/(^|[^\p{L}\p{M}'’])(\p{L})/gu,(_,p,c)=>p+c.toLocaleUpperCase("tr-TR"));
+}
+function sentenceLineTR(s){
+ let out=upperFirstTR(s.trim());
+ out=out.replace(/([.!?…]+)([ \t]+)(["“‘(\[]*)(\p{L})/gu,(m,p,ws,q,c,offset,full)=>{
+  const before=full.slice(0,offset);
+  if(p==="."&&(/(?:^|\s)\d+$/.test(before)||/(?:^|\s)(?:dr|prof|doç|sn|vb|vs|örn|bkz|no|m|cm|mm|kr|mt)$/iu.test(before)))return m;
+  return p+ws+q+c.toLocaleUpperCase("tr-TR");
+ });
+ if(out&&!/[.!?…]["”’')\]]*$/u.test(out))out=out.replace(/[,;:]+$/u,"")+".";
+ return out;
+}
+function formatReportText(s,type){
+ return String(s||"").split(/\r?\n/).map(x=>x.trim().replace(/^•\s*/,"")).filter(Boolean).map(x=>type==="staff"?titleCaseTR(x):sentenceLineTR(x)).join("\n");
+}
+function sizeReportPhotos(root){
+ root.querySelectorAll(".photoslot").forEach(slot=>{
+  const im=slot.querySelector("img"),cap=slot.querySelector("p");
+  if(!im)return;
+  const adjust=()=>{
+   if(!slot.isConnected||!im.naturalWidth||!im.naturalHeight)return;
+   const cw=slot.clientWidth;
+   const capH=cap?cap.offsetHeight+(parseFloat(getComputedStyle(cap).marginTop)||0):0;
+   const ch=slot.clientHeight-capH;
+   if(cw<1||ch<1)return;
+   const scale=Math.min(cw/im.naturalWidth,ch/im.naturalHeight);
+   im.style.flex="0 0 auto";
+   im.style.width=Math.floor(im.naturalWidth*scale)+"px";
+   im.style.height=Math.floor(im.naturalHeight*scale)+"px";
+   im.style.objectFit="contain";
+  };
+  if(im.complete&&im.naturalWidth)adjust();
+  else im.addEventListener("load",adjust,{once:true});
+ });
+}
+async function captureReportSheet(sheet){
+ const stage=document.createElement("div");
+ stage.style.cssText="position:fixed;left:0;top:0;width:794px;height:1123px;overflow:hidden;z-index:119;pointer-events:none;background:white";
+ const copy=sheet.cloneNode(true);
+ copy.style.margin="0";
+ copy.style.boxShadow="none";
+ stage.append(copy);
+ document.body.append(stage);
+ try{
+  await Promise.all(Array.from(copy.querySelectorAll("img")).map(n=>n.decode()));
+  sizeReportPhotos(stage);
+  return await window.html2canvas(copy,{
+   scale:2,backgroundColor:"#fff",logging:false,width:794,height:1123,
+   windowWidth:1280,windowHeight:1300,scrollX:0,scrollY:0,
+   onclone:doc=>{const overlay=doc.getElementById("busy");if(overlay)overlay.style.display="none"}
+  });
+ }finally{stage.remove()}
+}
+
 function notice(s,error=false){clearTimeout(noticeTimer);const n=$("notice");n.hidden=false;n.className="notice"+(error?" error":"");n.textContent=s;noticeTimer=setTimeout(()=>n.hidden=true,6500)}
 function busy(s){working=!!s;$("busy").hidden=!s;$("busyText").textContent=s||""}
 async function task(fn,msg="İşlem yapılıyor…"){if(working)return;busy(msg);try{await fn()}catch(e){console.error(e);notice(e.message||String(e),true)}finally{busy("")}}
@@ -59,9 +116,20 @@ async function loadImages(d){d.cover=await asset(d.snapshot.cover_path);d.logo=a
 function startReport(id){if(!leave())return;task(async()=>{const p=projects.find(p=>p.id===id);if(!p)throw Error("Proje bulunamadı.");draft={id:null,project_id:id,snapshot:snapshot(p),date:today(),works:"",staff:"",notes:"",per:2,photos:[]};await loadImages(draft);dirty=false;editor()},"Proje hazırlanıyor…")}
 function openReport(r,download=false){if(!leave())return;task(async()=>{draft={id:r.id,project_id:r.project_id,snapshot:{...r.snapshot},date:r.report_date,works:r.works,staff:r.staff,notes:r.notes,per:r.photos_per_page,photos:r.photos.map(x=>({...x}))};await loadImages(draft);dirty=false;editor();if(download)notice("PDF indir düğmesiyle dosyanı indirebilirsin.")},"Rapor açılıyor…")}
 function deleteReport(r){if(!confirm(filename({snapshot:r.snapshot,date:r.report_date})+" silinsin mi? Bu işlem geri alınamaz."))return;task(async()=>{checked(await sb.from("dr_reports").delete().eq("id",r.id).select("id").single());await cleanup(r.photos.map(x=>x.path).filter(Boolean));await refresh();go(view==="home"?"home":"reports",true);notice("Rapor silindi.")},"Rapor siliniyor…")}
-function editor(){view="editor";prepared=null;const d=draft;const h=heading("RAPOR DÜZENLEYİCİ",d.snapshot.name,address(d.snapshot),[btn("Arşive dön",()=>go("reports")),btn("Kaydet",saveReport,"primary")]);const grid=el("div","editor");const form=el("div","editorform");form.innerHTML='<section class="panel"><h3>01 · Rapor tarihi</h3><input type="date" id="rDate"><p id="rFile" class="muted small" style="margin-top:8px"></p></section><section class="panel"><h3>02 · Yapılan işler</h3><textarea id="rWorks" placeholder="Her yeni satır ayrı madde"></textarea></section><section class="panel"><h3>03 · Puantaj</h3><textarea id="rStaff" placeholder="5 Kalıpçı&#10;11 Demirci"></textarea><p class="muted small" id="staffCount"></p></section><section class="panel"><h3>04 · Notlar</h3><textarea id="rNotes" placeholder="Her yeni satır ayrı madde"></textarea></section><section class="panel"><h3>05 · Şantiye fotoğrafları</h3><label>Sayfa düzeni</label><select id="rPer"><option value="1">Sayfada 1 fotoğraf</option><option value="2">Sayfada 2 fotoğraf</option></select><label>Fotoğraf ekle</label><input type="file" id="rPhotos" accept="image/*" multiple><div id="photoList"></div></section><div class="actions"><button class="primary" id="save2">Raporu kaydet</button><button id="pdf">PDF indir</button><button id="share">WhatsApp için hazırla</button><button id="shareReady" class="primary" hidden>PDF paylaş / WhatsApp</button></div>';
+function editor(){view="editor";prepared=null;const d=draft;for(const k of ["works","staff","notes"])d[k]=formatReportText(d[k],k);const h=heading("RAPOR DÜZENLEYİCİ",d.snapshot.name,address(d.snapshot),[btn("Arşive dön",()=>go("reports")),btn("Kaydet",saveReport,"primary")]);const grid=el("div","editor");const form=el("div","editorform");form.innerHTML='<section class="panel"><h3>01 · Rapor tarihi</h3><input type="date" id="rDate"><p id="rFile" class="muted small" style="margin-top:8px"></p></section><section class="panel"><h3>02 · Yapılan işler</h3><textarea id="rWorks" placeholder="Her yeni satır ayrı madde"></textarea></section><section class="panel"><h3>03 · Puantaj</h3><textarea id="rStaff" placeholder="5 Kalıpçı&#10;11 Demirci"></textarea><p class="muted small" id="staffCount"></p></section><section class="panel"><h3>04 · Notlar</h3><textarea id="rNotes" placeholder="Her yeni satır ayrı madde"></textarea></section><section class="panel"><h3>05 · Şantiye fotoğrafları</h3><label>Sayfa düzeni</label><select id="rPer"><option value="1">Sayfada 1 fotoğraf</option><option value="2">Sayfada 2 fotoğraf</option></select><label>Fotoğraf ekle</label><input type="file" id="rPhotos" accept="image/*" multiple><div id="photoList"></div></section><div class="actions"><button class="primary" id="save2">Raporu kaydet</button><button id="pdf">PDF indir</button><button id="share">WhatsApp için hazırla</button><button id="shareReady" class="primary" hidden>PDF paylaş / WhatsApp</button></div>';
 const pre=el("div","previewbox");pre.innerHTML='<div class="toolbar"><strong>Canlı A4 önizleme</strong><span class="muted small" id="pageCount"></span></div><div class="previewscroll" id="previewScroll"><div class="pages" id="pages"></div></div>';grid.append(form,pre);content(h,grid);
 for(const [id,key] of [["rDate","date"],["rWorks","works"],["rStaff","staff"],["rNotes","notes"],["rPer","per"]]){$(id).value=String(d[key]);$(id).oninput=()=>{if(key==="date"&&!$(id).value)return;d[key]=key==="per"?Number($(id).value):$(id).value;change();schedule()}}
+for(const [id,key] of [["rWorks","works"],["rStaff","staff"],["rNotes","notes"]]){
+ $(id).onblur=()=>{
+  const formatted=formatReportText(d[key],key);
+  if(formatted!==d[key]){
+   d[key]=formatted;
+   $(id).value=formatted;
+   change();
+   schedule();
+  }
+ };
+}
 $("save2").onclick=saveReport;$("pdf").onclick=()=>makePdf(true);$("share").onclick=()=>makePdf(false);$("shareReady").onclick=sharePdf;
 $("rPhotos").onchange=()=>task(async()=>{let fail=0;for(const f of Array.from($("rPhotos").files)){try{d.photos.push({path:"",src:await processImage(f,false),caption:""})}catch(e){fail++}}$("rPhotos").value="";change();photoList();render();if(fail)notice(fail+" fotoğraf okunamadı. JPG veya PNG deneyin.",true)},"Fotoğraflar hazırlanıyor…");
 photoList();render()}
@@ -70,22 +138,22 @@ const icons={works:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
 function fullHeader(d){const h=el("div","reporthead");const date=el("div","reportdate",dateLabel(d.date));date.append(el("small","",weekday(d.date)));const title=el("div","reporttitle");title.append(el("span","","GÜNLÜK RAPOR"));const row=el("div","projectband");if(d.cover)row.append(img(d.cover));const info=el("div","projectinfo",d.snapshot.name);info.append(el("small","",address(d.snapshot)));row.append(info);h.append(date,title,row);return h}
 function contHeader(d,title){const h=el("div","conthead"),left=el("div"),date=el("div","date",dateLabel(d.date));left.append(el("strong","",title),el("small","",d.snapshot.name+" "+address(d.snapshot)));date.append(el("small","",weekday(d.date)));h.append(left,date);return h}
 function footer(d){const f=el("div","reportfoot");if(d.logo)f.append(img(d.logo));return f}
-function addTextPage(d,first){const sheet=el("article","sheet"),body=el("div","reportbody");sheet.append(first?fullHeader(d):contHeader(d,"GÜNLÜK RAPOR — DEVAM"),body,footer(d));$("pages").append(sheet);if(first){const title=sheet.querySelector(".reporttitle span");const w=title.getBoundingClientRect().width;title.style.transform="scaleX("+Math.min(1.5,730/Math.max(1,w))+")";const info=sheet.querySelector(".projectinfo");let size=36;while(info.scrollHeight>151&&size>17){info.style.fontSize=(--size)+"px";info.querySelector("small").style.fontSize=Math.max(15,size-5)+"px"}}return body}
+function addTextPage(d,first){const sheet=el("article","sheet"),body=el("div","reportbody");sheet.append(first?fullHeader(d):contHeader(d,"GÜNLÜK RAPOR — DEVAM"),body,footer(d));$("pages").append(sheet);if(first){const title=sheet.querySelector(".reporttitle span");const w=title.getBoundingClientRect().width;title.style.transform="scaleX("+Math.min(1.5,365/Math.max(1,w))+")";const info=sheet.querySelector(".projectinfo");let size=36;while(info.scrollHeight>151&&size>17){info.style.fontSize=(--size)+"px";info.querySelector("small").style.fontSize=Math.max(15,size-5)+"px"}}return body}
 function section(body,k,t){const s=el("section","reportsection");s.dataset.k=k;const heading=el("div","reportheading");heading.innerHTML=icons[k];heading.append(el("span","",t));const list=el("ul");s.append(heading,list);body.append(s);return list}
 function fits(b){return b.scrollHeight<=b.clientHeight+1}
 function render(){if(!draft||!$("pages"))return;clearTimeout(renderTimer);const d=draft,pages=$("pages");pages.style.zoom="1";pages.replaceChildren();let b=addTextPage(d,true);
-for(const [k,t,entries] of [["works","Yapılan İşler:",lines(d.works)],["staff","Puantaj:",lines(d.staff)],["notes","Notlar:",lines(d.notes)]]){
+for(const [k,t,entries] of [["works","Yapılan İşler:",lines(formatReportText(d.works,"works"))],["staff","Puantaj:",lines(formatReportText(d.staff,"staff"))],["notes","Notlar:",lines(formatReportText(d.notes,"notes"))]]){
 if(!entries.length){const u=section(b,k,t);if(!fits(b)){u.parentElement.remove();b=addTextPage(d,false);section(b,k,t)}continue}
 for(const entry of entries){let rest=entry;while(rest){const last=b.lastElementChild;let u=last?.dataset.k===k?last.querySelector("ul"):section(b,k,t);const li=el("li","",rest);u.append(li);if(fits(b)){rest="";continue}li.remove();if(!u.children.length)u.parentElement.remove();if(b.children.length){b=addTextPage(d,false);continue}u=section(b,k,t);const part=el("li");u.append(part);let lo=1,hi=rest.length,best=0;while(lo<=hi){const mid=Math.floor((lo+hi)/2);part.textContent=rest.slice(0,mid);if(fits(b)){best=mid;lo=mid+1}else hi=mid-1}best=Math.max(1,best);const space=rest.lastIndexOf(" ",best-1);if(space>best*.7)best=space;part.textContent=rest.slice(0,best);rest=rest.slice(best).trimStart();if(rest)b=addTextPage(d,false)}}}
 const per=d.per===1?1:2;
 for(let i=0;i<d.photos.length;i+=per){const items=d.photos.slice(i,i+per),page=el("article","sheet"),photoBody=el("div","photosheet");photoBody.style.gridTemplateRows="repeat("+items.length+",minmax(0,1fr))";items.forEach(p=>{const s=el("div","photoslot");s.append(img(p.src));if(p.caption)s.append(el("p","",p.caption));photoBody.append(s)});page.append(contHeader(d,"ŞANTİYE FOTOĞRAFLARI"),photoBody,footer(d));pages.append(page)}
-$("pageCount").textContent=pages.children.length+" A4 sayfa";$("rFile").textContent=filename(d);$("staffCount").textContent="Toplam personel: "+lines(d.staff).reduce((a,x)=>a+Number(x.match(/^\d+/)?.[0]||0),0);zoom()}
+sizeReportPhotos(pages);$("pageCount").textContent=pages.children.length+" A4 sayfa";$("rFile").textContent=filename(d);$("staffCount").textContent="Toplam personel: "+lines(d.staff).reduce((a,x)=>a+Number(x.match(/^\d+/)?.[0]||0),0);zoom()}
 function zoom(){const p=$("pages"),v=$("previewScroll");if(p&&v)p.style.zoom=String(Math.min(1,Math.max(.15,v.clientWidth/794)))}
 function schedule(){clearTimeout(renderTimer);renderTimer=setTimeout(render,120)}
 window.addEventListener("resize",zoom);
-function saveReport(){if(!draft)return;task(async()=>{const d=draft;if(!/^\d{4}-\d{2}-\d{2}$/.test(d.date))throw Error("Geçerli bir tarih girin.");const old=reports.find(r=>r.id===d.id);const created=[],paths=[];let saved;try{for(const p of d.photos)paths.push(p.path||await upload(p.src,"reports",created));const data={user_id:user.id,project_id:d.project_id,snapshot:d.snapshot,report_date:d.date,works:d.works,staff:d.staff,notes:d.notes,photos_per_page:d.per,photos:d.photos.map((p,i)=>({path:paths[i],caption:p.caption||""})),updated_at:new Date().toISOString()};saved=checked(d.id?await sb.from("dr_reports").update(data).eq("id",d.id).select("*").single():await sb.from("dr_reports").insert(data).select("*").single())}catch(e){await cleanup(created);throw e}d.id=saved.id;d.photos.forEach((p,i)=>p.path=paths[i]);dirty=false;if(old)await cleanup(old.photos.map(p=>p.path).filter(p=>p&&!paths.includes(p)));await refresh();notice("Rapor kaydedildi.")},"Rapor ve fotoğraflar kaydediliyor…")}
+function saveReport(){if(!draft)return;task(async()=>{const d=draft;if(!/^\d{4}-\d{2}-\d{2}$/.test(d.date))throw Error("Geçerli bir tarih girin.");const old=reports.find(r=>r.id===d.id);const created=[],paths=[];let saved;try{for(const p of d.photos)paths.push(p.path||await upload(p.src,"reports",created));const data={user_id:user.id,project_id:d.project_id,snapshot:d.snapshot,report_date:d.date,works:formatReportText(d.works,"works"),staff:formatReportText(d.staff,"staff"),notes:formatReportText(d.notes,"notes"),photos_per_page:d.per,photos:d.photos.map((p,i)=>({path:paths[i],caption:p.caption||""})),updated_at:new Date().toISOString()};saved=checked(d.id?await sb.from("dr_reports").update(data).eq("id",d.id).select("*").single():await sb.from("dr_reports").insert(data).select("*").single())}catch(e){await cleanup(created);throw e}d.id=saved.id;d.photos.forEach((p,i)=>p.path=paths[i]);dirty=false;if(old)await cleanup(old.photos.map(p=>p.path).filter(p=>p&&!paths.includes(p)));await refresh();notice("Rapor kaydedildi.")},"Rapor ve fotoğraflar kaydediliyor…")}
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=el("a");a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
-async function makePdf(download){if(!draft)return;await task(async()=>{if(!window.html2canvas||!window.jspdf)throw Error("PDF kütüphanesi yüklenemedi. İnternet bağlantısını kontrol edin.");render();const pages=$("pages");pages.style.zoom="1";try{await document.fonts.ready;await Promise.all([...pages.querySelectorAll("img")].map(n=>n.decode()));const pdf=new window.jspdf.jsPDF({orientation:"portrait",unit:"mm",format:"a4",compress:true});const sheets=[...pages.children];for(let i=0;i<sheets.length;i++){$("busyText").textContent="PDF hazırlanıyor: "+(i+1)+"/"+sheets.length;const canvas=await window.html2canvas(sheets[i],{scale:2,backgroundColor:"#fff",logging:false,width:794,height:1123,windowWidth:1600,windowHeight:1300,scrollX:0,scrollY:0,onclone:doc=>{const a=doc.getElementById("pages");a.style.zoom="1";doc.getElementById("previewScroll").style.overflow="visible";doc.getElementById("previewScroll").style.width="794px"}});if(i)pdf.addPage();pdf.addImage(canvas.toDataURL("image/jpeg",.94),"JPEG",0,0,210,297);canvas.width=1;canvas.height=1}prepared={blob:pdf.output("blob"),name:filename(draft)};if(download){downloadBlob(prepared.blob,prepared.name);notice("PDF hazırlandı.")}else{$("shareReady").hidden=false;notice("PDF hazır. PDF paylaş düğmesine basıp WhatsApp'ı seç.")}}finally{zoom()}},"PDF hazırlanıyor…")}
+async function makePdf(download){if(!draft)return;await task(async()=>{if(!window.html2canvas||!window.jspdf)throw Error("PDF kütüphanesi yüklenemedi. İnternet bağlantısını kontrol edin.");render();const pages=$("pages");pages.style.zoom="1";try{await document.fonts.ready;await Promise.all([...pages.querySelectorAll("img")].map(n=>n.decode()));const pdf=new window.jspdf.jsPDF({orientation:"portrait",unit:"mm",format:"a4",compress:true});const sheets=[...pages.children];for(let i=0;i<sheets.length;i++){$("busyText").textContent="PDF hazırlanıyor: "+(i+1)+"/"+sheets.length;const canvas=await captureReportSheet(sheets[i]);if(i)pdf.addPage();pdf.addImage(canvas.toDataURL("image/jpeg",.94),"JPEG",0,0,210,297);canvas.width=1;canvas.height=1}prepared={blob:pdf.output("blob"),name:filename(draft)};if(download){downloadBlob(prepared.blob,prepared.name);notice("PDF hazırlandı.")}else{$("shareReady").hidden=false;notice("PDF hazır. PDF paylaş düğmesine basıp WhatsApp'ı seç.")}}finally{zoom()}},"PDF hazırlanıyor…")}
 async function sharePdf(){if(!prepared)return;const file=new File([prepared.blob],prepared.name,{type:"application/pdf"});try{if(navigator.canShare?.({files:[file]})&&navigator.share){await navigator.share({files:[file],title:prepared.name});return}downloadBlob(prepared.blob,prepared.name);notice("Bu tarayıcı dosya paylaşımını desteklemiyor. İndirilen PDF'yi WhatsApp'a ekleyin.")}catch(e){if(e.name!=="AbortError"){downloadBlob(prepared.blob,prepared.name);notice("Paylaşım başarısız. PDF indirildi; WhatsApp'a ekleyebilirsiniz.",true)}}}
 function accountScreen(){const h=heading("HESAP","Hesabım","Şifreni güvenli şekilde güncelle.");const p=el("form","panel projectedit");p.innerHTML='<label>Yeni şifre</label><input id="newPassword" type="password" autocomplete="new-password" minlength="8" required><label>Yeni şifre tekrar</label><input id="confirmPassword" type="password" autocomplete="new-password" minlength="8" required><button class="primary" style="margin-top:15px" type="submit">Şifreyi değiştir</button><p class="muted small" style="margin-top:12px">Kullanıcı adıyla giriş kullanılır. E-posta doğrulaması ve e-posta ile şifre kurtarma bu sürümde yoktur.</p>';content(h,p);p.onsubmit=e=>{e.preventDefault();task(async()=>{const pw=$("newPassword").value;if(pw.length<8||pw!==$("confirmPassword").value)throw Error("Şifreler aynı ve en az 8 karakter olmalı.");checked(await sb.auth.updateUser({password:pw}));p.reset();notice("Şifren güncellendi.")},"Şifre güncelleniyor…")}}
 window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=""}});

@@ -59,3 +59,13 @@ body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,Ari
  .archive-dialog-bar strong{width:100%;overflow-wrap:anywhere}
 }
 @media(max-width:340px){.archive-grid{grid-template-columns:1fr}}
+
+/* v3.0 */
+.archive-photo button{min-height:40px}
+.archive-dialog textarea{min-height:85px}
+.archive-dialog .actions{margin-top:15px}
+@media(max-width:700px){
+ .archive-photo button{min-height:44px}
+ .archive-dialog .panel{padding:10px}
+ .heading .actions button{white-space:normal}
+}

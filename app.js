@@ -116,7 +116,7 @@ const photoArchive=(function archiveModule(){
   for(const report of reports.filter(r=>r.project_id===projectId)){
    const date=report.report_date;
    if(!map.has(date))map.set(date,[]);
-   map.get(date).push(...(Array.isArray(report.photos)?report.photos:[]).map(p=>({...p})));
+   map.get(date).push(...(Array.isArray(report.photos)?report.photos:[]).map(p=>({...p,reportId:report.id})));
   }
   return Array.from(map.entries()).filter(([,photos])=>photos.length).map(([date,photos])=>{
    photos.sort((a,b)=>(Number(a.number)||Number.MAX_SAFE_INTEGER)-(Number(b.number)||Number.MAX_SAFE_INTEGER));
@@ -129,7 +129,7 @@ const photoArchive=(function archiveModule(){
    for(let i=0;i<group.photos.length;i++){
     const p=group.photos[i];
     $("busyText").textContent="ZIP hazırlanıyor: "+(i+1)+"/"+group.photos.length;
-    const blob=checked(await bucket.download(p.path));
+    const blob=await downloadAsset(p.path);
     files.set(photoName(p,group.date,i),new Uint8Array(await blob.arrayBuffer()));
    }
    const name=cleanName(shortDate(group.date)+" "+project.name+" Şantiye Fotoğrafları")+".zip";
@@ -148,7 +148,7 @@ const photoArchive=(function archiveModule(){
   dialog.addEventListener("click",e=>{if(e.target===dialog)dialog.close()});
   dialog.showModal();
   try{
-   const blob=checked(await bucket.download(p.path));
+   const blob=await downloadAsset(p.path);
    if(!dialog.isConnected)return;
    const url=URL.createObjectURL(blob);
    dialog.addEventListener("close",()=>URL.revokeObjectURL(url),{once:true});
@@ -178,16 +178,16 @@ const photoArchive=(function archiveModule(){
    preview.loadPhoto=async()=>{
     try{
      if(!preview.isConnected)return;
-     const result=checked(await bucket.createSignedUrl(p.path,900));
+     const thumb=await archiveThumb(p.path);
      if(!preview.isConnected)return;
-     const im=img(result.signedUrl);
+     const im=img(thumb);
      im.alt=name;im.loading="lazy";
      preview.replaceChildren(im);
     }catch(e){preview.textContent="Önizleme yüklenemedi"}
    };
    item.append(preview,el("strong","archive-filename",name));
    if(p.caption)item.append(el("p","muted small",p.caption));
-   item.append(btn("Büyüt",()=>openPhoto(p,name)));
+   item.append(btn("Büyüt",()=>openPhoto(p,name)),btn("Düzenle",()=>editArchivePhoto(p)),btn("Sil",()=>deleteArchivePhoto(p),"danger"));
    grid.append(item);
    if(observer)observer.observe(preview);
    else preview.loadPhoto();
@@ -195,7 +195,7 @@ const photoArchive=(function archiveModule(){
   return observer;
  }
  function archiveScreen(){
-  const h=heading("FOTOĞRAF ARŞİVİ","Şantiye Fotoğrafları","Projelerinin fotoğraflarını tarih bazında incele ve ZIP olarak indir.");
+  const h=heading("FOTOĞRAF ARŞİVİ","Şantiye Fotoğrafları","Projelerinin fotoğraflarını tarih bazında incele ve ZIP olarak indir.",[btn("Drive aktarımını kontrol et",manualDriveSync)]);
   const controls=el("div","panel archive-controls");
   const label=el("label","","Proje");
   const projectSelect=el("select");
@@ -253,9 +253,129 @@ function empty(t){return el("div","empty",t)}
 function content(...nodes){$("content").replaceChildren(...nodes)}
 function fileData(file){return new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file)})}
 async function processImage(file,alpha=false){const src=await fileData(file);const n=new Image();n.src=src;await n.decode();const scale=Math.min(1,(alpha?1800:2400)/Math.max(n.naturalWidth,n.naturalHeight));const c=document.createElement("canvas");c.width=Math.max(1,Math.round(n.naturalWidth*scale));c.height=Math.max(1,Math.round(n.naturalHeight*scale));const ctx=c.getContext("2d");if(!alpha){ctx.fillStyle="#fff";ctx.fillRect(0,0,c.width,c.height)}ctx.drawImage(n,0,0,c.width,c.height);return c.toDataURL(alpha?"image/png":"image/jpeg",.91)}
-async function asset(path){if(!path)return "";if(path.startsWith("data:image/"))return path;if(urls.has(path))return urls.get(path);const blob=checked(await bucket.download(path));const src=await fileData(blob);urls.set(path,src);return src}
-async function upload(src,folder,created){const blob=await (await fetch(src)).blob();const path=user.id+"/"+folder+"/"+crypto.randomUUID()+(blob.type==="image/png"?".png":".jpg");checked(await bucket.upload(path,blob,{contentType:blob.type,upsert:false}));created.push(path);urls.set(path,src);return path}
-async function cleanup(paths){if(!paths.length)return;try{for(let i=0;i<paths.length;i+=50)checked(await bucket.remove(paths.slice(i,i+50)));paths.forEach(p=>urls.delete(p))}catch(e){console.error(e);notice("Kayıt tamamlandı ancak bazı kullanılmayan görseller temizlenemedi.",true)}}
+
+async function driveRequest(action,params={}){
+ const {session}=checked(await sb.auth.getSession());
+ if(!session)throw Error("Oturumunuz sona erdi.");
+ const r=await fetch("https://mxvubpmlatmpcihvnhii.supabase.co/functions/v1/drive-storage",{
+  method:"POST",
+  headers:{"Content-Type":"application/json","apikey":"sb_publishable_HiVYsAqYw9J9w3ckTWoPkA_lkdsns4P","Authorization":"Bearer "+session.access_token},
+  body:JSON.stringify({action,...params})
+ });
+ const data=await r.json();
+ if(!r.ok||!data.success)throw Error(data.error||data.message||"Drive bağlantı hatası");
+ return data;
+}
+async function downloadAsset(path){
+ const result=await driveRequest("read",{path});
+ if(result.found)return await(await fetch(result.src)).blob();
+ return checked(await bucket.download(path));
+}
+async function archiveThumb(path){
+ const result=await driveRequest("read",{path,thumbnail:true});
+ if(result.found)return result.src;
+ return fileData(checked(await bucket.download(path)));
+}
+async function asset(path){
+ if(!path)return "";
+ if(path.startsWith("data:image/"))return path;
+ if(urls.has(path))return urls.get(path);
+ const src=await fileData(await downloadAsset(path));
+ if(path.includes("/projects/")){
+  if(urls.size>=24)urls.delete(urls.keys().next().value);
+  urls.set(path,src);
+ }
+ return src;
+}
+async function upload(src,folder,created){
+ const ext=src.startsWith("data:image/png")?".png":".jpg";
+ const path=user.id+"/"+folder+"/"+crypto.randomUUID()+ext;
+ await driveRequest("put",{path,src});
+ created.push(path);
+ return path;
+}
+// Uygulama kaynaklı silme, Drive dosyalarına uygulanmaz.
+async function cleanup(paths){for(const p of paths)urls.delete(p)}
+function linkedPaths(){
+ const set=new Set();
+ for(const p of projects)for(const k of ["cover_path","logo_path"])if(p[k])set.add(p[k]);
+ for(const r of reports){
+  for(const k of ["cover_path","logo_path"])if(r.snapshot[k])set.add(r.snapshot[k]);
+  for(const p of r.photos||[])if(p.path)set.add(p.path);
+ }
+ return [...set];
+}
+async function syncAllDrive(manual=false){
+ await driveRequest("ping");
+ const paths=linkedPaths(),todo=[];
+ const bozer=(user.email||"").toLowerCase()==="bozer@users.rapor.example.com";
+ for(let i=0;i<paths.length;i+=100){
+  const batch=paths.slice(i,i+100);
+  const status=await driveRequest("status",{paths:batch});
+  const map=new Map(status.rows.map(r=>[r.path,r]));
+  for(const p of batch){
+   const m=map.get(p);
+   if(m?.state==="pending"||((bozer||manual)&&(!m||!m.legacy_removed)))todo.push(p);
+  }
+ }
+ let ok=0,failed=0;
+ for(let i=0;i<todo.length;i++){
+  $("busyText").textContent="Drive aktarımı: "+(i+1)+"/"+todo.length;
+  try{await driveRequest("sync",{path:todo[i]});ok++}
+  catch(e){console.error(e);failed++}
+ }
+ if(todo.length||manual)notice(ok+" dosya aktarıldı. "+failed+" dosya başarısız."+(failed?" Yeniden deneyebilirsiniz.":""),failed>0);
+}
+function manualDriveSync(){
+ task(async()=>{await refresh();await syncAllDrive(true);go("photos",true)},"Drive arşivi kontrol ediliyor…");
+}
+async function latestArchiveReport(p){
+ return checked(await sb.from("dr_reports").select("*").eq("id",p.reportId).single());
+}
+async function updateArchiveReport(r,photos){
+ return checked(await sb.from("dr_reports").update({photos,updated_at:new Date().toISOString()}).eq("id",r.id).eq("updated_at",r.updated_at).select("*").single());
+}
+function deleteArchivePhoto(p){
+ if(!confirm("Fotoğraf uygulamadan ve ilgili rapordan kaldırılacak. Google Drive'daki dosya korunacak. Devam edilsin mi?"))return;
+ task(async()=>{
+  const r=await latestArchiveReport(p);
+  if(!r.photos.some(x=>x.path===p.path))throw Error("Fotoğraf artık bulunmuyor");
+  await driveRequest("sync",{path:p.path});
+  await updateArchiveReport(r,r.photos.filter(x=>x.path!==p.path));
+  await refresh();go("photos",true);
+  notice("Fotoğraf kaldırıldı. Drive kopyası korundu.");
+ },"Fotoğraf kaydı kaldırılıyor…");
+}
+function editArchivePhoto(p){
+ const dialog=el("dialog","archive-dialog");
+ const form=el("div","panel");
+ const cap=el("textarea");cap.maxLength=180;cap.value=p.caption||"";
+ const f=el("input");f.type="file";f.accept="image/*";
+ const actions=el("div","actions");
+ const save=btn("Kaydet",async()=>{
+  if(working)return;
+  save.disabled=true;
+  await task(async()=>{
+   const r=await latestArchiveReport(p);
+   if(!r.photos.some(x=>x.path===p.path))throw Error("Fotoğraf bulunamadı");
+   if(f.files[0]){
+    const src=await processImage(f.files[0],false);
+    await driveRequest("replace",{path:p.path,src});
+    urls.delete(p.path);
+   }
+   await updateArchiveReport(r,r.photos.map(x=>x.path===p.path?{...x,caption:cap.value.trim()}:x));
+   dialog.close();await refresh();go("photos",true);notice("Fotoğraf güncellendi.");
+  },"Fotoğraf düzenleniyor…");
+  save.disabled=false;
+ },"primary");
+ actions.append(save,btn("Vazgeç",()=>dialog.close()));
+ form.append(el("h3","","Fotoğrafı düzenle"),el("label","","Açıklama"),cap,el("label","","Yeni fotoğraf (isteğe bağlı)"),f,el("p","muted small","Fotoğraf numarası korunur. Yeni görsel seçersen Drive dosyasının içeriği güncellenir."),actions);
+ dialog.append(form);
+ document.body.append(dialog);
+ dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+ dialog.showModal();
+}
+
 function userAlias(s){return s.toLowerCase().trim()+"@users.rapor.example.com"}
 function authError(e){let s=e.message||String(e);if(/invalid login credentials/i.test(s))return "Kullanıcı adı veya şifre hatalı.";if(/already registered|already exists/i.test(s))return "Bu kullanıcı adı zaten kullanılıyor.";if(/email not confirmed/i.test(s))return "Supabase e-posta onayı ayarını kontrol edin.";return s}
 
@@ -272,7 +392,7 @@ async function refresh(){
  }
  [projects,reports]=await Promise.all([all("dr_projects","created_at"),all("dr_reports","report_date")]);
 }
-async function activate(u){user=u;$("auth").hidden=true;$("shell").hidden=false;$("usernameDisplay").textContent=u.user_metadata?.username||u.email.split("@")[0];await refresh();go("home",true)}
+async function activate(u){user=u;$("auth").hidden=true;$("shell").hidden=false;$("usernameDisplay").textContent=u.user_metadata?.username||u.email.split("@")[0];await refresh();try{await syncAllDrive(false)}catch(e){notice("Drive bağlantısı: "+e.message,true)}go("home",true)}
 let register=false;
 $("authToggle").onclick=()=>{register=!register;$("authTitle").textContent=register?"Hesap oluştur":"Hesabına giriş yap";$("authSubmit").textContent=register?"Üye ol":"Giriş yap";$("authToggle").textContent=register?"Zaten hesabın var mı? Giriş yap":"Hesabın yok mu? Üye ol";$("authPassword").autocomplete=register?"new-password":"current-password"};
 $("authForm").onsubmit=e=>{e.preventDefault();task(async()=>{const name=$("authUsername").value.trim().toLowerCase(),password=$("authPassword").value;if(!/^[a-z0-9_]{3,30}$/.test(name))throw Error("Kullanıcı adı 3–30 karakter; a-z, 0-9 veya alt çizgi içermeli.");if(password.length<8)throw Error("Şifre en az 8 karakter olmalı.");try{const result=checked(register?await sb.auth.signUp({email:userAlias(name),password,options:{data:{username:name}}}):await sb.auth.signInWithPassword({email:userAlias(name),password}));if(!result.session)throw Error("Oturum oluşturulamadı. Supabase e-posta onayı ve üyelik ayarını kontrol edin.");$("authPassword").value="";await activate(result.user)}catch(err){throw Error(authError(err))}},register?"Hesap oluşturuluyor…":"Giriş yapılıyor…")};
@@ -295,7 +415,18 @@ function newReportScreen(){const h=heading("YENİ RAPOR","Proje seç","Proje bil
 async function loadImages(d){d.cover=await asset(d.snapshot.cover_path);d.logo=await asset(d.snapshot.logo_path);for(let i=0;i<d.photos.length;i+=6){await Promise.all(d.photos.slice(i,i+6).map(async p=>p.src=await asset(p.path)))}}
 function startReport(id){if(!leave())return;task(async()=>{const p=projects.find(p=>p.id===id);if(!p)throw Error("Proje bulunamadı.");draft={id:null,project_id:id,snapshot:snapshot(p),date:today(),works:"",staff:"",notes:"",per:2,photos:[]};await loadImages(draft);dirty=false;editor()},"Proje hazırlanıyor…")}
 function openReport(r,download=false){if(!leave())return;task(async()=>{draft={id:r.id,project_id:r.project_id,snapshot:{...r.snapshot},date:r.report_date,works:r.works,staff:r.staff,notes:r.notes,per:r.photos_per_page,photos:r.photos.map(x=>({...x}))};await loadImages(draft);dirty=false;editor();if(download)notice("PDF indir düğmesiyle dosyanı indirebilirsin.")},"Rapor açılıyor…")}
-function deleteReport(r){if(!confirm(filename({snapshot:r.snapshot,date:r.report_date})+" silinsin mi? Bu işlem geri alınamaz."))return;task(async()=>{checked(await sb.from("dr_reports").delete().eq("id",r.id).select("id").single());await cleanup(r.photos.map(x=>x.path).filter(Boolean));await refresh();go(view==="home"?"home":"reports",true);notice("Rapor silindi.")},"Rapor siliniyor…")}
+
+function deleteReport(r){
+ if(!confirm(filename({snapshot:r.snapshot,date:r.report_date})+" silinsin mi? Drive fotoğrafları korunacak."))return;
+ task(async()=>{
+  const latest=checked(await sb.from("dr_reports").select("*").eq("id",r.id).single());
+  for(const p of latest.photos)await driveRequest("sync",{path:p.path});
+  checked(await sb.from("dr_reports").delete().eq("id",r.id).eq("updated_at",latest.updated_at).select("id").single());
+  await refresh();go(view==="home"?"home":"reports",true);
+  notice("Rapor silindi. Drive fotoğrafları korundu.");
+ },"Rapor siliniyor…");
+}
+
 function editor(){view="editor";prepared=null;const d=draft;for(const k of ["works","staff","notes"])d[k]=formatReportText(d[k],k);const h=heading("RAPOR DÜZENLEYİCİ",d.snapshot.name,address(d.snapshot),[btn("Arşive dön",()=>go("reports")),btn("Kaydet",saveReport,"primary")]);const grid=el("div","editor");const form=el("div","editorform");form.innerHTML='<section class="panel"><h3>01 · Rapor tarihi</h3><input type="date" id="rDate"><p id="rFile" class="muted small" style="margin-top:8px"></p></section><section class="panel"><h3>02 · Yapılan işler</h3><textarea id="rWorks" placeholder="Her yeni satır ayrı madde"></textarea></section><section class="panel"><h3>03 · Puantaj</h3><textarea id="rStaff" placeholder="5 Kalıpçı&#10;11 Demirci"></textarea><p class="muted small" id="staffCount"></p></section><section class="panel"><h3>04 · Notlar</h3><textarea id="rNotes" placeholder="Her yeni satır ayrı madde"></textarea></section><section class="panel"><h3>05 · Şantiye fotoğrafları</h3><label>Sayfa düzeni</label><select id="rPer"><option value="1">Sayfada 1 fotoğraf</option><option value="2">Sayfada 2 fotoğraf</option></select><label>Fotoğraf ekle</label><input type="file" id="rPhotos" accept="image/*" multiple><div id="photoList"></div></section><div class="actions"><button class="primary" id="save2">Raporu kaydet</button><button id="pdf">PDF indir</button><button id="share">WhatsApp için hazırla</button><button id="shareReady" class="primary" hidden>PDF paylaş / WhatsApp</button></div>';
 const pre=el("div","previewbox");pre.innerHTML='<div class="toolbar"><strong>Canlı A4 önizleme</strong><span class="muted small" id="pageCount"></span></div><div class="previewscroll" id="previewScroll"><div class="pages" id="pages"></div></div>';grid.append(form,pre);content(h,grid);
 for(const [id,key] of [["rDate","date"],["rWorks","works"],["rStaff","staff"],["rNotes","notes"],["rPer","per"]]){$(id).value=String(d[key]);$(id).oninput=()=>{if(key==="date"&&!$(id).value)return;d[key]=key==="per"?Number($(id).value):$(id).value;change();schedule()}}
@@ -331,7 +462,45 @@ sizeReportPhotos(pages);$("pageCount").textContent=pages.children.length+" A4 sa
 function zoom(){const p=$("pages"),v=$("previewScroll");if(p&&v)p.style.zoom=String(Math.min(1,Math.max(.15,v.clientWidth/794)))}
 function schedule(){clearTimeout(renderTimer);renderTimer=setTimeout(render,120)}
 window.addEventListener("resize",zoom);
-function saveReport(){if(!draft)return;task(async()=>{const d=draft;if(!/^\d{4}-\d{2}-\d{2}$/.test(d.date))throw Error("Geçerli bir tarih girin.");const old=reports.find(r=>r.id===d.id);const created=[],paths=[];let saved;try{for(const p of d.photos)paths.push(p.path||await upload(p.src,"reports",created));const data={user_id:user.id,project_id:d.project_id,snapshot:d.snapshot,report_date:d.date,works:formatReportText(d.works,"works"),staff:formatReportText(d.staff,"staff"),notes:formatReportText(d.notes,"notes"),photos_per_page:d.per,photos:d.photos.map((p,i)=>({path:paths[i],caption:p.caption||""})),updated_at:new Date().toISOString()};saved=checked(d.id?await sb.from("dr_reports").update(data).eq("id",d.id).select("*").single():await sb.from("dr_reports").insert(data).select("*").single())}catch(e){await cleanup(created);throw e}d.id=saved.id;d.photos.forEach((p,i)=>{p.path=paths[i];p.number=saved.photos[i]?.number});photoList();dirty=false;if(old)await cleanup(old.photos.map(p=>p.path).filter(p=>p&&!paths.includes(p)));await refresh();notice("Rapor kaydedildi.")},"Rapor ve fotoğraflar kaydediliyor…")}
+
+function saveReport(){
+ if(!draft)return;
+ task(async()=>{
+  const d=draft;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(d.date))throw Error("Geçerli bir tarih girin.");
+  const old=reports.find(r=>r.id===d.id);
+  if(old){
+   for(const p of old.photos){
+    if(!d.photos.some(x=>x.path===p.path))await driveRequest("sync",{path:p.path});
+   }
+  }
+  const created=[];
+  for(const p of d.photos){
+   if(!p.path)p.path=await upload(p.src,"reports",created);
+  }
+  const data={
+   user_id:user.id,project_id:d.project_id,snapshot:d.snapshot,report_date:d.date,
+   works:formatReportText(d.works,"works"),staff:formatReportText(d.staff,"staff"),
+   notes:formatReportText(d.notes,"notes"),photos_per_page:d.per,
+   photos:d.photos.map(p=>({path:p.path,caption:p.caption||""})),
+   updated_at:new Date().toISOString()
+  };
+  const query=d.id?sb.from("dr_reports").update(data).eq("id",d.id).eq("updated_at",old.updated_at):sb.from("dr_reports").insert(data);
+  const saved=checked(await query.select("*").single());
+  d.id=saved.id;
+  d.photos.forEach((p,i)=>p.number=saved.photos[i]?.number);
+  dirty=false;photoList();
+  let failed=0;
+  for(let i=0;i<d.photos.length;i++){
+   $("busyText").textContent="Drive klasörleri düzenleniyor: "+(i+1)+"/"+d.photos.length;
+   try{await driveRequest("sync",{path:d.photos[i].path})}
+   catch(e){console.error(e);failed++}
+  }
+  await refresh();
+  notice(failed?"Rapor kaydedildi. "+failed+" fotoğrafın Drive düzenlemesi bekliyor. Arşivde aktarımı tekrar çalıştırın.":"Rapor ve Drive fotoğrafları kaydedildi.",failed>0);
+ },"Rapor ve fotoğraflar kaydediliyor…");
+}
+
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=el("a");a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
 async function makePdf(download){if(!draft)return;await task(async()=>{if(!window.html2canvas||!window.jspdf)throw Error("PDF kütüphanesi yüklenemedi. İnternet bağlantısını kontrol edin.");render();const pages=$("pages");pages.style.zoom="1";try{await document.fonts.ready;await Promise.all([...pages.querySelectorAll("img")].map(n=>n.decode()));const pdf=new window.jspdf.jsPDF({orientation:"portrait",unit:"mm",format:"a4",compress:true});const sheets=[...pages.children];for(let i=0;i<sheets.length;i++){$("busyText").textContent="PDF hazırlanıyor: "+(i+1)+"/"+sheets.length;const canvas=await captureReportSheet(sheets[i]);if(i)pdf.addPage();pdf.addImage(canvas.toDataURL("image/jpeg",.94),"JPEG",0,0,210,297);canvas.width=1;canvas.height=1}prepared={blob:pdf.output("blob"),name:filename(draft)};if(download){downloadBlob(prepared.blob,prepared.name);notice("PDF hazırlandı.")}else{$("shareReady").hidden=false;notice("PDF hazır. PDF paylaş düğmesine basıp WhatsApp'ı seç.")}}finally{zoom()}},"PDF hazırlanıyor…")}
 async function sharePdf(){if(!prepared)return;const file=new File([prepared.blob],prepared.name,{type:"application/pdf"});try{if(navigator.canShare?.({files:[file]})&&navigator.share){await navigator.share({files:[file],title:prepared.name});return}downloadBlob(prepared.blob,prepared.name);notice("Bu tarayıcı dosya paylaşımını desteklemiyor. İndirilen PDF'yi WhatsApp'a ekleyin.")}catch(e){if(e.name!=="AbortError"){downloadBlob(prepared.blob,prepared.name);notice("Paylaşım başarısız. PDF indirildi; WhatsApp'a ekleyebilirsiniz.",true)}}}
